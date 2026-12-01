@@ -49,7 +49,7 @@ Deployed Engineer as the target role. I direct, you build.
 ## Quest order
 1. fan-mail-triage (completed not in Git repo yet)
 2. plant-care-desk (completed not in Git repo yet)
-3. context-budget 
+3. context-budget (completed, in 3-context-budget/)
 4. training-log-server
 5. account-health-api
 6. court-desk-agent

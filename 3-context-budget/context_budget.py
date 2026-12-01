@@ -7,6 +7,7 @@ from pathlib import Path
 
 import anthropic
 from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, field_validator
 
 HERE = Path(__file__).parent
 MODEL = "claude-haiku-5-5"
@@ -14,7 +15,12 @@ RECENT_TURNS = 6
 # Claude Haiku 5.5 list prices, US dollars per million tokens.
 PRICE_IN = 0.10
 PRICE_OUT = 0.50
-VERSIONS = ("full", "recent", "summary")
+VERSIONS = ("full", "recent", "summary", "facts")
+# Versions that put condensed earlier context after the system prompt, and its label.
+CONTEXT_LABELS = {
+    "summary": "Note of the earlier conversation:",
+    "facts": "Facts from the earlier conversation (JSON):",
+}
 
 SYSTEM_PROMPT = (
     "You are reviewing a customer support chat. "
@@ -27,6 +33,30 @@ SUMMARY_PROMPT = (
     "(refunds, amounts, dates, times) and anything still unresolved. "
     "Drop greetings and small talk. Plain sentences, 80 words or fewer."
 )
+
+FACTS_PROMPT = (
+    "Extract facts from this customer support chat. "
+    "order_id: the order number exactly as written. "
+    "refund: the refund promised to the customer, including the amount. "
+    "delivery_day: the day delivery is currently booked for, with date and time if given."
+)
+
+
+class Facts(BaseModel):
+    """The facts extracted from the older turns. Bad output raises ValidationError."""
+
+    model_config = ConfigDict(extra="forbid")  # no unexpected fields
+
+    order_id: str
+    refund: str
+    delivery_day: str
+
+    @field_validator("order_id", "refund", "delivery_day")
+    @classmethod
+    def not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
 
 
 def check_api_key() -> None:
@@ -49,40 +79,70 @@ def build_messages(version: str, turns: list[dict], question: str,
                    note: str | None = None) -> list[dict]:
     """Build the message list for one version. Never calls the API.
 
-    Order is always: system prompt, note (summary only), turns, question.
-    "full" uses every turn; "recent" and "summary" use the last 6.
+    Order is always: system prompt, note, turns, question.
+    The note is the summary text ("summary") or the facts JSON ("facts").
+    "full" uses every turn; the other versions use the last 6.
     """
     if version not in VERSIONS:
         raise ValueError(f"Unknown version {version!r}. Choose from: {', '.join(VERSIONS)}")
-    if version == "summary" and not note:
-        raise ValueError("The 'summary' version needs a note. Call summarise() first.")
+    if version in CONTEXT_LABELS and not note:
+        raise ValueError(f"The {version!r} version needs a note. "
+                         "Call summarise() or extract_facts() first.")
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if version == "summary":
-        messages.append({"role": "system", "content": f"Note of the earlier conversation:\n{note}"})
+    if version in CONTEXT_LABELS:
+        messages.append({"role": "system", "content": f"{CONTEXT_LABELS[version]}\n{note}"})
     kept = turns if version == "full" else turns[-RECENT_TURNS:]
     messages += [{"role": t["role"], "content": t["content"]} for t in kept]
     messages.append({"role": "user", "content": question})
     return messages
 
 
-def to_api(messages: list[dict]) -> dict:
-    """Split the leading system entries into the API's separate `system` field."""
+def to_api(messages: list[dict], cache: bool = False) -> dict:
+    """Split the leading system entries into the API's separate `system` field.
+
+    With cache=True, mark the end of the stable prefix for prompt caching.
+    The prefix is everything before the question: system prompt, note, turns.
+    So the marker goes on the message just before the question, not on the
+    question itself, which changes on every call.
+    """
     system_parts = []
-    rest = list(messages)
+    rest = [dict(m) for m in messages]
     while rest and rest[0]["role"] == "system":
         system_parts.append(rest.pop(0)["content"])
+    if cache and len(rest) >= 2:
+        last_turn = rest[-2]
+        last_turn["content"] = [{"type": "text", "text": last_turn["content"],
+                                 "cache_control": {"type": "ephemeral"}}]
     return {"system": "\n\n".join(system_parts), "messages": rest}
 
 
-def ask(client, messages: list[dict]):
+def ask(client, messages: list[dict], cache: bool = False):
     """Send one message list and return the full API response."""
     return client.messages.create(
         model=MODEL,
         max_tokens=1024,
         output_config={"effort": "low"},
-        **to_api(messages),
+        **to_api(messages, cache),
     )
+
+
+def run_cached(client, version: str, turns: list[dict], questions: list[dict],
+               note: str | None = None, runs: int = 2) -> None:
+    """Run one version several times with caching on; print cache figures per call.
+
+    Total input = input_tokens (uncached) + cache_creation (written) + cache_read.
+    """
+    print(f"=== {version}, caching on, {runs} runs ===")
+    print(f"{'Run':<5}{'Q':<4}{'Uncached':>10}{'Written':>10}{'Read':>8}{'Total in':>10}")
+    for run in range(1, runs + 1):
+        for q in questions:
+            u = ask(client, build_messages(version, turns, q["question"], note), cache=True).usage
+            written = u.cache_creation_input_tokens or 0
+            read = u.cache_read_input_tokens or 0
+            print(f"{run:<5}{q['id']:<4}{u.input_tokens:>10}{written:>10}{read:>8}"
+                  f"{u.input_tokens + written + read:>10}")
+    print()
 
 
 def answer_text(response) -> str:
@@ -110,6 +170,27 @@ def summarise(turns: list[dict], client=None):
         messages=[{"role": "user", "content": transcript(turns)}],
     )
     return answer_text(response), response.usage
+
+
+def extract_facts(turns: list[dict], client=None):
+    """Extract order_id, refund and delivery_day as JSON, in one call.
+
+    The API is given the Facts schema, so it can only return that shape.
+    Pydantic then validates it: bad output raises pydantic.ValidationError.
+    Returns (facts, usage).
+    """
+    client = client or anthropic.Anthropic()
+    schema = Facts.model_json_schema()
+    response = client.messages.create(
+        model=MODEL,
+        max_tokens=1024,
+        output_config={"effort": "low",
+                       "format": {"type": "json_schema", "schema": schema}},
+        system=FACTS_PROMPT,
+        messages=[{"role": "user", "content": transcript(turns)}],
+    )
+    facts = Facts.model_validate_json(answer_text(response))
+    return facts, response.usage
 
 
 def is_right(answer: str, expected: str) -> bool:
@@ -154,27 +235,31 @@ def print_table(results: list[dict]) -> None:
               f"{r['correct']:>6}/{r['asked']}")
 
 
-def print_break_even(results: list[dict], summary_cost: float) -> None:
-    """How many questions before summary's one-off call pays for itself against full."""
+def print_break_even(results: list[dict], one_off: dict[str, float]) -> None:
+    """For each version with a one-off call, how many questions before it beats full."""
     by_name = {r["version"]: r for r in results}
-    if "full" not in by_name or "summary" not in by_name:
+    if "full" not in by_name:
         return
-    saving = by_name["full"]["cost"] - by_name["summary"]["cost"]
-    print(f"\nSummary saves ${saving:.7f} per question against full, "
-          f"after a one-off ${summary_cost:.7f} for the note.")
-    if saving <= 0:
-        print("Summary never breaks even against full at these figures.")
-        return
-    break_even = summary_cost / saving
-    print(f"Break-even: {break_even:.1f} questions. "
-          f"From {int(break_even) + 1} questions on, summary is cheaper overall.")
+    for version, extra in one_off.items():
+        if version not in by_name:
+            continue
+        saving = by_name["full"]["cost"] - by_name[version]["cost"]
+        print(f"\n{version}: saves ${saving:.7f} per question against full, "
+              f"after a one-off ${extra:.7f}.")
+        if saving <= 0:
+            print(f"  {version} never breaks even against full at these figures.")
+            continue
+        break_even = extra / saving
+        print(f"  Break-even: {break_even:.1f} questions. "
+              f"From {int(break_even) + 1} questions on, {version} is cheaper overall.")
 
 
 def dry_run(turns: list[dict], question: str) -> None:
     """Print roles and the first 40 characters of each message. Sends nothing."""
-    placeholder_note = "(dry run placeholder: no summary was generated)"
     for version in VERSIONS:
-        note = placeholder_note if version == "summary" else None
+        note = None
+        if version in CONTEXT_LABELS:
+            note = f"(dry run placeholder: no {version} call was made)"
         messages = build_messages(version, turns, question, note)
         print(f"=== {version}: {len(messages)} messages ===")
         for i, m in enumerate(messages, 1):
@@ -195,31 +280,49 @@ def main() -> None:
     check_api_key()
     client = anthropic.Anthropic()
 
+    # "cache full recent" runs those versions twice each with prompt caching on.
+    caching = bool(args) and args[0] == "cache"
+    if caching:
+        args = args[1:] or ["full"]
+
     chosen = args or list(VERSIONS)
     for version in chosen:
         if version not in VERSIONS and version != "note":
             sys.exit(f"Unknown version '{version}'. Choose from: {', '.join(VERSIONS)}")
 
-    # The summary note is made once, before the loop, and reused.
-    note = None
-    summary_cost = 0.0
+    # Notes are made once, before the loop, and reused for every question.
+    older = turns[:-RECENT_TURNS]
+    notes = {}
+    one_off = {}
     if "summary" in chosen or "note" in chosen:
-        note, usage = summarise(turns[:-RECENT_TURNS], client)
-        summary_cost = cost(usage.input_tokens, usage.output_tokens)
-        print(f"Summary note ({len(note.split())} words): {note}\n")
+        note, usage = summarise(older, client)
+        notes["summary"] = note
+        one_off["summary"] = cost(usage.input_tokens, usage.output_tokens)
+        print(f"Summary note ({len(note.split())} words): {note}")
         print(f"One-off summary cost: {usage.input_tokens} input + "
-              f"{usage.output_tokens} output tokens = ${summary_cost:.7f}\n")
-        if chosen == ["note"]:
-            return
+              f"{usage.output_tokens} output tokens = ${one_off['summary']:.7f}\n")
+    if "facts" in chosen:
+        facts, usage = extract_facts(older, client)
+        notes["facts"] = facts.model_dump_json()
+        one_off["facts"] = cost(usage.input_tokens, usage.output_tokens)
+        print(f"Facts: {notes['facts']}")
+        print(f"One-off facts cost: {usage.input_tokens} input + "
+              f"{usage.output_tokens} output tokens = ${one_off['facts']:.7f}\n")
+    if chosen == ["note"]:
+        return
+
+    if caching:
+        for version in chosen:
+            run_cached(client, version, turns, questions, notes.get(version))
+        return
 
     results = []
     for version in chosen:
         if version in VERSIONS:
-            results.append(run_version(client, version, turns, questions, note))
+            results.append(run_version(client, version, turns, questions, notes.get(version)))
     print()
     print_table(results)
-    print_break_even(results, summary_cost)
-
+    print_break_even(results, one_off)
 
 if __name__ == "__main__":
     main()
