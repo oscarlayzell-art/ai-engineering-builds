@@ -11,9 +11,18 @@ from dotenv import load_dotenv
 HERE = Path(__file__).parent
 MODEL = "claude-haiku-5-5"
 RECENT_TURNS = 6
+VERSIONS = ("full", "recent", "summary")
+
 SYSTEM_PROMPT = (
     "You are reviewing a customer support chat. "
     "Answer the final question briefly, using only what the chat says."
+)
+
+SUMMARY_PROMPT = (
+    "You are condensing a customer support chat for a colleague who takes over. "
+    "Keep every identifier (order numbers), every commitment made to the customer "
+    "(refunds, amounts, dates, times) and anything still unresolved. "
+    "Drop greetings and small talk. Plain sentences, 80 words or fewer."
 )
 
 
@@ -33,29 +42,70 @@ def load_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def build_request(turns: list[dict], question: str, note: str | None = None) -> dict:
-    """Build one request for any version, in the fixed order:
-    system prompt, then note (if any), then turns, then the question.
+def build_messages(version: str, turns: list[dict], question: str,
+                   note: str | None = None) -> list[dict]:
+    """Build the message list for one version. Never calls the API.
 
-    The API takes the system prompt in its own `system` field, so the note
-    goes straight after it there. Turns and the question become `messages`.
+    Order is always: system prompt, note (summary only), turns, question.
+    "full" uses every turn; "recent" and "summary" use the last 6.
     """
-    system = SYSTEM_PROMPT
-    if note:
-        system += f"\n\nNote of the earlier conversation:\n{note}"
-    messages = [{"role": t["role"], "content": t["content"]} for t in turns]
+    if version not in VERSIONS:
+        raise ValueError(f"Unknown version {version!r}. Choose from: {', '.join(VERSIONS)}")
+    if version == "summary" and not note:
+        raise ValueError("The 'summary' version needs a note. Call summarise() first.")
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if version == "summary":
+        messages.append({"role": "system", "content": f"Note of the earlier conversation:\n{note}"})
+    kept = turns if version == "full" else turns[-RECENT_TURNS:]
+    messages += [{"role": t["role"], "content": t["content"]} for t in kept]
     messages.append({"role": "user", "content": question})
-    return {"system": system, "messages": messages}
+    return messages
 
 
-def ask(client, request: dict):
-    """Send one request and return the full API response."""
+def to_api(messages: list[dict]) -> dict:
+    """Split the leading system entries into the API's separate `system` field."""
+    system_parts = []
+    rest = list(messages)
+    while rest and rest[0]["role"] == "system":
+        system_parts.append(rest.pop(0)["content"])
+    return {"system": "\n\n".join(system_parts), "messages": rest}
+
+
+def ask(client, messages: list[dict]):
+    """Send one message list and return the full API response."""
     return client.messages.create(
         model=MODEL,
         max_tokens=1024,
         output_config={"effort": "low"},
-        **request,
+        **to_api(messages),
     )
+
+
+def answer_text(response) -> str:
+    """Join the text blocks of a response (skipping any thinking blocks)."""
+    return "".join(block.text for block in response.content if block.type == "text")
+
+
+def transcript(turns: list[dict]) -> str:
+    """Turns as plain text, one line each: 'Customer: ...' / 'Agent: ...'."""
+    speaker = {"user": "Customer", "assistant": "Agent"}
+    return "\n".join(f"{speaker[t['role']]}: {t['content']}" for t in turns)
+
+
+def summarise(turns: list[dict], client=None) -> str:
+    """Condense turns into a note of 80 words or fewer, in one call."""
+    client = client or anthropic.Anthropic()
+    response = client.messages.create(
+        model=MODEL,
+        max_tokens=1024,
+        output_config={"effort": "low"},
+        system=SUMMARY_PROMPT,
+        messages=[{"role": "user", "content": transcript(turns)}],
+    )
+    print(f"(summary call: {response.usage.input_tokens} input tokens, "
+          f"{response.usage.output_tokens} output tokens)")
+    return answer_text(response)
 
 
 def is_right(answer: str, expected: str) -> bool:
@@ -63,14 +113,14 @@ def is_right(answer: str, expected: str) -> bool:
     return expected.lower() in answer.lower()
 
 
-def run_version(client, name: str, turns: list[dict], questions: list[dict],
+def run_version(client, version: str, turns: list[dict], questions: list[dict],
                 note: str | None = None) -> None:
     """Ask every question as a separate call and print the results."""
-    print(f"=== Version: {name} ({len(turns)} turns) ===")
+    print(f"=== Version: {version} ===")
     correct = 0
     input_tokens = []
     for q in questions:
-        response = ask(client, build_request(turns, q["question"], note))
+        response = ask(client, build_messages(version, turns, q["question"], note))
         answer = answer_text(response)
         right = is_right(answer, q["answer_contains"])
         correct += right
@@ -84,29 +134,48 @@ def run_version(client, name: str, turns: list[dict], questions: list[dict],
     print(f"Average input tokens per call: {average:.0f}")
 
 
-def answer_text(response) -> str:
-    """Join the text blocks of a response (skipping any thinking blocks)."""
-    return "".join(block.text for block in response.content if block.type == "text")
+def dry_run(turns: list[dict], question: str) -> None:
+    """Print roles and the first 40 characters of each message. Sends nothing."""
+    placeholder_note = "(dry run placeholder: no summary was generated)"
+    for version in VERSIONS:
+        note = placeholder_note if version == "summary" else None
+        messages = build_messages(version, turns, question, note)
+        print(f"=== {version}: {len(messages)} messages ===")
+        for i, m in enumerate(messages, 1):
+            print(f"{i:>2}  {m['role']:<9}  {m['content'][:40]!r}")
+        print()
 
 
 def main() -> None:
-    check_api_key()
     turns = load_jsonl(HERE / "chat.jsonl")
     questions = load_jsonl(HERE / "questions.jsonl")
     print(f"Turns: {len(turns)}  Questions: {len(questions)}\n")
+    args = sys.argv[1:]
 
-    versions = {
-        "full": turns,
-        "recent": turns[-RECENT_TURNS:],
-    }
-    chosen = sys.argv[1:] or list(versions)
-    for name in chosen:
-        if name not in versions:
-            sys.exit(f"Unknown version '{name}'. Choose from: {', '.join(versions)}")
+    if args == ["dry"]:
+        dry_run(turns, questions[0]["question"])
+        return
 
+    check_api_key()
     client = anthropic.Anthropic()
-    for name in chosen:
-        run_version(client, name, versions[name], questions, note=None)
+
+    if args == ["note"]:
+        note = summarise(turns[:-RECENT_TURNS], client)
+        print(f"\nNote:\n{note}\n\nWord count: {len(note.split())}")
+        return
+
+    chosen = args or list(VERSIONS)
+    for version in chosen:
+        if version not in VERSIONS:
+            sys.exit(f"Unknown version '{version}'. Choose from: {', '.join(VERSIONS)}")
+
+    for version in chosen:
+        note = None
+        if version == "summary":
+            # One summary call, reused for all four questions.
+            note = summarise(turns[:-RECENT_TURNS], client)
+            print(f"Note ({len(note.split())} words): {note}\n")
+        run_version(client, version, turns, questions, note)
         print()
 
 
