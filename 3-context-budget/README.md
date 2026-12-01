@@ -1,6 +1,7 @@
 # Context budget
 
-Human written: I've learnt different ways to optimise 
+Why I've built this: I've learnt different ways to control context to optimise for correct answers and token spend. After speaking with a senior developer at work, who emphasised the importance of understanding the cost of architecture decisions pre-emptively, I wanted to measure those costs rather than guess them. This is a basic demo, but it shows there is no one-size-fits-all approach to context engineering: the right choice depends on the scenario.
+
 
 Four ways to fit a 24-turn support chat into a model request, compared by tokens, cost
 and answers kept.
@@ -64,8 +65,6 @@ makes `pip install` fail with "No such file or directory".
 - No argument runs all four versions and prints the table (18 calls, about a fifth of a
   penny on `claude-haiku-5-5`).
 - `full`, `recent`, `summary` or `facts` runs one version; `note` prints just the summary note.
-- `cache full recent` runs each named version twice with prompt caching on and prints the
-  cache figures for every call (8 calls per version).
 
 ## What I measured
 
@@ -139,68 +138,6 @@ extraction and every question larger and more expensive than measured here. Anyt
 schema leaves out is lost entirely. For example, "How wide is the alcove?" has no field, so
 facts would fail it, while the free-text summary keeps that detail. Summary is the more
 general approach; facts is cheaper only when you know what will be asked.
-
-## Prompt caching
-
-Prompt caching lets the API store the start of a request and reuse it on later requests
-that begin with exactly the same content. Cached tokens are read at a tenth of the normal
-input price; writing them to the cache the first time costs 1.25 times the normal price.
-The cache lasts about 5 minutes.
-
-**What is cached:** everything before the question, meaning the system prompt, the note (if
-any) and the chat turns. These are identical for every question, so the cache marker goes on
-the last chat turn. The question comes after the marker and is never cached. Putting the
-marker on the question would not work: each cache entry would then include that one question,
-and the next question could never reuse it.
-
-**Why the order matters:** caching is a prefix match. The API reuses a cached entry only if
-the new request is identical from the very first token up to the marker. That is why the
-fixed order (system prompt, note, turns, question) matters: everything stable comes first,
-and the one part that changes, the question, comes last. If the question came before the
-turns, every request would differ from the second message onwards and nothing useful could
-be cached.
-
-**What I measured:** each version run twice, four questions per run, caching on. "Written"
-and "Read" are the `cache_creation_input_tokens` and `cache_read_input_tokens` usage figures;
-"Uncached" is `input_tokens`.
-
-`full`:
-
-| Run | Q | Uncached | Written | Read | Total input |
-|---|---|---|---|---|---|
-| 1 | 1 | 12 | 646 | 0 | 658 |
-| 1 | 2 | 13 | 0 | 646 | 659 |
-| 1 | 3 | 17 | 0 | 646 | 663 |
-| 1 | 4 | 16 | 0 | 646 | 662 |
-| 2 | 1 | 12 | 0 | 646 | 658 |
-| 2 | 2 to 4 | 13 to 17 | 0 | 646 | 659 to 663 |
-
-`recent`: zero written and zero read on all eight calls (171 to 176 uncached input tokens each).
-
-- **Full:** the first call writes the 646-token prefix to the cache, and every later call
-  reads it, including the first question of the second run. Only the question itself (12 to
-  17 tokens) is processed at full price.
-- **Recent:** nothing is cached, and that is not a bug. The API only caches a prefix of at
-  least a minimum size, 512 tokens for this model according to Anthropic's SDK guidance.
-  Recent's prefix is about 160 tokens. Summary's and facts' prefixes (about 400 and 250
-  tokens) are also below the minimum, so caching would not help them at this chat length.
-  The minimum differs by model; some need 1,024 tokens or more.
-
-Input cost for one run of full's four questions:
-
-| | Input cost | Against no caching |
-|---|---|---|
-| No caching | $0.0002642 | 100% |
-| Caching, first run (one write, three reads) | $0.0001059 | 40% |
-| Caching, second run (all reads) | $0.0000316 | 12% |
-
-With caching, full's per-question input cost drops below every other version, while still
-sending all 24 turns and getting 4/4. That changes the picture from the earlier comparison:
-when the history is long enough to cache, keeping all of it can be cheaper than condensing
-it, with no risk of losing a fact. The condensed versions only gain from caching once their
-prefix passes the minimum, which a longer chat would reach.
-
-Output tokens are not affected by caching, so they cost the same as before.
 
 ## One thing that went wrong
 
