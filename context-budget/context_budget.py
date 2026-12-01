@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 HERE = Path(__file__).parent
 MODEL = "claude-haiku-5-5"
+RECENT_TURNS = 6
 SYSTEM_PROMPT = (
     "You are reviewing a customer support chat. "
     "Answer the final question briefly, using only what the chat says."
@@ -94,8 +95,19 @@ def main() -> None:
     questions = load_jsonl(HERE / "questions.jsonl")
     print(f"Turns: {len(turns)}  Questions: {len(questions)}\n")
 
+    versions = {
+        "full": turns,
+        "recent": turns[-RECENT_TURNS:],
+    }
+    chosen = sys.argv[1:] or list(versions)
+    for name in chosen:
+        if name not in versions:
+            sys.exit(f"Unknown version '{name}'. Choose from: {', '.join(versions)}")
+
     client = anthropic.Anthropic()
-    run_version(client, "full", turns, questions, note=None)
+    for name in chosen:
+        run_version(client, name, versions[name], questions, note=None)
+        print()
 
 
 if __name__ == "__main__":
