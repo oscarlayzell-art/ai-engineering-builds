@@ -93,8 +93,11 @@ def transcript(turns: list[dict]) -> str:
     return "\n".join(f"{speaker[t['role']]}: {t['content']}" for t in turns)
 
 
-def summarise(turns: list[dict], client=None) -> str:
-    """Condense turns into a note of 80 words or fewer, in one call."""
+def summarise(turns: list[dict], client=None):
+    """Condense turns into a note of 80 words or fewer, in one call.
+
+    Returns (note, usage) so the caller can report the one-off token cost.
+    """
     client = client or anthropic.Anthropic()
     response = client.messages.create(
         model=MODEL,
@@ -103,9 +106,7 @@ def summarise(turns: list[dict], client=None) -> str:
         system=SUMMARY_PROMPT,
         messages=[{"role": "user", "content": transcript(turns)}],
     )
-    print(f"(summary call: {response.usage.input_tokens} input tokens, "
-          f"{response.usage.output_tokens} output tokens)")
-    return answer_text(response)
+    return answer_text(response), response.usage
 
 
 def is_right(answer: str, expected: str) -> bool:
@@ -114,24 +115,28 @@ def is_right(answer: str, expected: str) -> bool:
 
 
 def run_version(client, version: str, turns: list[dict], questions: list[dict],
-                note: str | None = None) -> None:
-    """Ask every question as a separate call and print the results."""
-    print(f"=== Version: {version} ===")
+                note: str | None = None) -> dict:
+    """Ask every question as a separate call. Return average tokens and score."""
     correct = 0
     input_tokens = []
     for q in questions:
         response = ask(client, build_messages(version, turns, q["question"], note))
-        answer = answer_text(response)
-        right = is_right(answer, q["answer_contains"])
+        right = is_right(answer_text(response), q["answer_contains"])
         correct += right
         input_tokens.append(response.usage.input_tokens)
-        print(f"\nQ{q['id']}: {q['question']}")
-        print(f"A: {answer}")
-        print(f"{'RIGHT' if right else 'WRONG'} (looking for '{q['answer_contains']}')"
-              f"  input tokens: {response.usage.input_tokens}")
+        print(f"  {version:<8} Q{q['id']}  {'right' if right else 'WRONG'}  "
+              f"{response.usage.input_tokens} input tokens")
+    # Average = total input tokens across the questions / number of questions.
     average = sum(input_tokens) / len(input_tokens)
-    print(f"\nCorrect: {correct}/{len(questions)}")
-    print(f"Average input tokens per call: {average:.0f}")
+    return {"version": version, "average": average, "correct": correct, "asked": len(questions)}
+
+
+def print_table(results: list[dict]) -> None:
+    """One plain-text table: version, average input tokens, correct."""
+    print(f"{'Version':<10}{'Input tokens (avg per question)':>34}{'Correct':>10}")
+    print("-" * 54)
+    for r in results:
+        print(f"{r['version']:<10}{r['average']:>34.0f}{r['correct']:>7}/{r['asked']}")
 
 
 def dry_run(turns: list[dict], question: str) -> None:
@@ -159,24 +164,27 @@ def main() -> None:
     check_api_key()
     client = anthropic.Anthropic()
 
-    if args == ["note"]:
-        note = summarise(turns[:-RECENT_TURNS], client)
-        print(f"\nNote:\n{note}\n\nWord count: {len(note.split())}")
-        return
-
     chosen = args or list(VERSIONS)
     for version in chosen:
-        if version not in VERSIONS:
+        if version not in VERSIONS and version != "note":
             sys.exit(f"Unknown version '{version}'. Choose from: {', '.join(VERSIONS)}")
 
+    # The summary note is made once, before the loop, and reused.
+    note = None
+    if "summary" in chosen or "note" in chosen:
+        note, usage = summarise(turns[:-RECENT_TURNS], client)
+        print(f"Summary note ({len(note.split())} words): {note}\n")
+        print(f"One-off summary cost: {usage.input_tokens} input tokens, "
+              f"{usage.output_tokens} output tokens\n")
+        if chosen == ["note"]:
+            return
+
+    results = []
     for version in chosen:
-        note = None
-        if version == "summary":
-            # One summary call, reused for all four questions.
-            note = summarise(turns[:-RECENT_TURNS], client)
-            print(f"Note ({len(note.split())} words): {note}\n")
-        run_version(client, version, turns, questions, note)
-        print()
+        if version in VERSIONS:
+            results.append(run_version(client, version, turns, questions, note))
+    print()
+    print_table(results)
 
 
 if __name__ == "__main__":
