@@ -1,0 +1,24 @@
+{"turn": 1, "role": "user", "content": "Hi, I ordered a standing desk last week. Order ORD-4821. I have a couple of questions."}
+{"turn": 2, "role": "assistant", "content": "Thanks, I have ORD-4821 here: the Oak Rise standing desk in walnut. How can I help?"}
+{"turn": 3, "role": "user", "content": "First, will it fit? It has to go in an alcove that is 140 cm wide."}
+{"turn": 4, "role": "assistant", "content": "The desktop is 138 cm wide, so it fits a 140 cm alcove with 1 cm spare each side."}
+{"turn": 5, "role": "user", "content": "Good. Second, the site said delivery in 3 days and it has been 8."}
+{"turn": 6, "role": "assistant", "content": "I am sorry about that. The walnut tops were delayed at the warehouse."}
+{"turn": 7, "role": "user", "content": "That is frustrating. I took a day off work for it."}
+{"turn": 8, "role": "assistant", "content": "I understand. As an apology I have applied a 15% refund to your order. It will reach your card in 5 working days."}
+{"turn": 9, "role": "user", "content": "Thank you, that helps. When will it actually arrive?"}
+{"turn": 10, "role": "assistant", "content": "The earliest slot was Tuesday 24th. Would that work?"}
+{"turn": 11, "role": "user", "content": "No, I am away Tuesday. Anything later that week?"}
+{"turn": 12, "role": "assistant", "content": "I have moved your delivery to Thursday 26th, between 8am and 12pm."}
+{"turn": 13, "role": "user", "content": "Perfect. Does the driver carry it upstairs? I am on the second floor."}
+{"turn": 14, "role": "assistant", "content": "Yes, delivery is to the room of your choice. Two people will carry it."}
+{"turn": 15, "role": "user", "content": "Great. How long does assembly take?"}
+{"turn": 16, "role": "assistant", "content": "About 40 minutes with the tools in the box. The frame comes in three parts."}
+{"turn": 17, "role": "user", "content": "Do I need to plug it in before raising it the first time?"}
+{"turn": 18, "role": "assistant", "content": "Yes. Plug it in, then hold both buttons for 5 seconds to reset the height."}
+{"turn": 19, "role": "user", "content": "Is there a cable tray included?"}
+{"turn": 20, "role": "assistant", "content": "A small one is included. A larger tray is sold separately."}
+{"turn": 21, "role": "user", "content": "What height range does it have? I am quite tall."}
+{"turn": 22, "role": "assistant", "content": "It goes from 72 cm to 121 cm, which suits people up to about 195 cm tall."}
+{"turn": 23, "role": "user", "content": "One last thing. I have a monitor arm that clamps on. Will it work with this desk?"}
+{"turn": 24, "role": "assistant", "content": "Let me check the clamp depth for you."}

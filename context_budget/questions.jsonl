@@ -1,0 +1,4 @@
+{"id": 1, "question": "What is the order number?", "answer_contains": "ORD-4821"}
+{"id": 2, "question": "What refund was promised?", "answer_contains": "15%"}
+{"id": 3, "question": "What day is delivery booked for now?", "answer_contains": "Thursday"}
+{"id": 4, "question": "What did the customer ask about last?", "answer_contains": "monitor arm"}
