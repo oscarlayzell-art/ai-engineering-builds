@@ -11,6 +11,9 @@ from dotenv import load_dotenv
 HERE = Path(__file__).parent
 MODEL = "claude-haiku-5-5"
 RECENT_TURNS = 6
+# Claude Haiku 5.5 list prices, US dollars per million tokens.
+PRICE_IN = 0.10
+PRICE_OUT = 0.50
 VERSIONS = ("full", "recent", "summary")
 
 SYSTEM_PROMPT = (
@@ -116,27 +119,55 @@ def is_right(answer: str, expected: str) -> bool:
 
 def run_version(client, version: str, turns: list[dict], questions: list[dict],
                 note: str | None = None) -> dict:
-    """Ask every question as a separate call. Return average tokens and score."""
+    """Ask every question as a separate call. Return average tokens, cost and score."""
     correct = 0
     input_tokens = []
+    output_tokens = []
     for q in questions:
         response = ask(client, build_messages(version, turns, q["question"], note))
         right = is_right(answer_text(response), q["answer_contains"])
         correct += right
         input_tokens.append(response.usage.input_tokens)
+        output_tokens.append(response.usage.output_tokens)
         print(f"  {version:<8} Q{q['id']}  {'right' if right else 'WRONG'}  "
-              f"{response.usage.input_tokens} input tokens")
-    # Average = total input tokens across the questions / number of questions.
-    average = sum(input_tokens) / len(input_tokens)
-    return {"version": version, "average": average, "correct": correct, "asked": len(questions)}
+              f"{response.usage.input_tokens} in, {response.usage.output_tokens} out")
+    # Average = total tokens across the questions / number of questions.
+    avg_in = sum(input_tokens) / len(input_tokens)
+    avg_out = sum(output_tokens) / len(output_tokens)
+    return {"version": version, "avg_in": avg_in, "avg_out": avg_out,
+            "cost": cost(avg_in, avg_out), "correct": correct, "asked": len(questions)}
+
+
+def cost(input_tokens: float, output_tokens: float) -> float:
+    """Dollar cost of a number of input and output tokens."""
+    return (input_tokens * PRICE_IN + output_tokens * PRICE_OUT) / 1_000_000
 
 
 def print_table(results: list[dict]) -> None:
-    """One plain-text table: version, average input tokens, correct."""
-    print(f"{'Version':<10}{'Input tokens (avg per question)':>34}{'Correct':>10}")
-    print("-" * 54)
+    """One plain-text table of averages per question."""
+    print("Averages per question:")
+    print(f"{'Version':<10}{'Input':>8}{'Output':>8}{'Combined':>10}{'Cost ($)':>12}{'Correct':>9}")
+    print("-" * 57)
     for r in results:
-        print(f"{r['version']:<10}{r['average']:>34.0f}{r['correct']:>7}/{r['asked']}")
+        print(f"{r['version']:<10}{r['avg_in']:>8.0f}{r['avg_out']:>8.0f}"
+              f"{r['avg_in'] + r['avg_out']:>10.0f}{r['cost']:>12.7f}"
+              f"{r['correct']:>6}/{r['asked']}")
+
+
+def print_break_even(results: list[dict], summary_cost: float) -> None:
+    """How many questions before summary's one-off call pays for itself against full."""
+    by_name = {r["version"]: r for r in results}
+    if "full" not in by_name or "summary" not in by_name:
+        return
+    saving = by_name["full"]["cost"] - by_name["summary"]["cost"]
+    print(f"\nSummary saves ${saving:.7f} per question against full, "
+          f"after a one-off ${summary_cost:.7f} for the note.")
+    if saving <= 0:
+        print("Summary never breaks even against full at these figures.")
+        return
+    break_even = summary_cost / saving
+    print(f"Break-even: {break_even:.1f} questions. "
+          f"From {int(break_even) + 1} questions on, summary is cheaper overall.")
 
 
 def dry_run(turns: list[dict], question: str) -> None:
@@ -171,11 +202,13 @@ def main() -> None:
 
     # The summary note is made once, before the loop, and reused.
     note = None
+    summary_cost = 0.0
     if "summary" in chosen or "note" in chosen:
         note, usage = summarise(turns[:-RECENT_TURNS], client)
+        summary_cost = cost(usage.input_tokens, usage.output_tokens)
         print(f"Summary note ({len(note.split())} words): {note}\n")
-        print(f"One-off summary cost: {usage.input_tokens} input tokens, "
-              f"{usage.output_tokens} output tokens\n")
+        print(f"One-off summary cost: {usage.input_tokens} input + "
+              f"{usage.output_tokens} output tokens = ${summary_cost:.7f}\n")
         if chosen == ["note"]:
             return
 
@@ -185,6 +218,7 @@ def main() -> None:
             results.append(run_version(client, version, turns, questions, note))
     print()
     print_table(results)
+    print_break_even(results, summary_cost)
 
 
 if __name__ == "__main__":
