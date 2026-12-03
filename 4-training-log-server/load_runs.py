@@ -54,7 +54,7 @@ def load(runs: list[tuple], db_path: Path) -> int:
 def main() -> None:
     runs = read_runs(CSV_PATH)
     count = load(runs, DB_PATH)
-    print(f"Loaded {count} runs into {DB_PATH.name}")
+    print(f"{count} runs")
 
 
 if __name__ == "__main__":
