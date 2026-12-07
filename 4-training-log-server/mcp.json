@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "training-log": {
+      "command": ".venv/Scripts/python.exe",
+      "args": ["server.py"]
+    }
+  }
+}
